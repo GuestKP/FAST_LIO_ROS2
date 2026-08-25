@@ -44,11 +44,11 @@ void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num)
   point_filter_num = pfilt_num;
 }
 
-void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::UniquePtr &msg, PointCloudXYZI::Ptr& pcl_out)
-{
-  avia_handler(msg);
-  *pcl_out = pl_surf;
-}
+// void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::UniquePtr &msg, PointCloudXYZI::Ptr& pcl_out)
+// {
+//   avia_handler(msg);
+//   *pcl_out = pl_surf;
+// }
 
 void Preprocess::process(const sensor_msgs::msg::PointCloud2::UniquePtr &msg, PointCloudXYZI::Ptr& pcl_out)
 {
@@ -85,6 +85,10 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::UniquePtr &msg, Po
       mid360_handler(msg);
       break;
 
+    case ROBOSENSE:
+      robosense_handler(msg);
+      break;
+
     default:
       default_handler(msg);
       break;
@@ -92,106 +96,106 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::UniquePtr &msg, Po
   *pcl_out = pl_surf;
 }
 
-void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr &msg)
-{
-  pl_surf.clear();
-  pl_corn.clear();
-  pl_full.clear();
-  double t1 = omp_get_wtime();
-  int plsize = msg->point_num;
-  // cout<<"plsie: "<<plsize<<endl;
+// void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr &msg)
+// {
+//   pl_surf.clear();
+//   pl_corn.clear();
+//   pl_full.clear();
+//   double t1 = omp_get_wtime();
+//   int plsize = msg->point_num;
+//   // cout<<"plsie: "<<plsize<<endl;
 
-  pl_corn.reserve(plsize);
-  pl_surf.reserve(plsize);
-  pl_full.resize(plsize);
+//   pl_corn.reserve(plsize);
+//   pl_surf.reserve(plsize);
+//   pl_full.resize(plsize);
 
-  for (int i = 0; i < N_SCANS; i++)
-  {
-    pl_buff[i].clear();
-    pl_buff[i].reserve(plsize);
-  }
-  uint valid_num = 0;
+//   for (int i = 0; i < N_SCANS; i++)
+//   {
+//     pl_buff[i].clear();
+//     pl_buff[i].reserve(plsize);
+//   }
+//   uint valid_num = 0;
 
-  if (feature_enabled)
-  {
-    for (uint i = 1; i < plsize; i++)
-    {
-      if ((msg->points[i].line < N_SCANS) &&
-          ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
-      {
-        pl_full[i].x = msg->points[i].x;
-        pl_full[i].y = msg->points[i].y;
-        pl_full[i].z = msg->points[i].z;
-        pl_full[i].intensity = msg->points[i].reflectivity;
-        pl_full[i].curvature =
-            msg->points[i].offset_time / float(1000000);  // use curvature as time of each laser points
+//   if (feature_enabled)
+//   {
+//     for (uint i = 1; i < plsize; i++)
+//     {
+//       if ((msg->points[i].line < N_SCANS) &&
+//           ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
+//       {
+//         pl_full[i].x = msg->points[i].x;
+//         pl_full[i].y = msg->points[i].y;
+//         pl_full[i].z = msg->points[i].z;
+//         pl_full[i].intensity = msg->points[i].reflectivity;
+//         pl_full[i].curvature =
+//             msg->points[i].offset_time / float(1000000);  // use curvature as time of each laser points
 
-        bool is_new = false;
-        if ((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7) || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7) ||
-            (abs(pl_full[i].z - pl_full[i - 1].z) > 1e-7))
-        {
-          pl_buff[msg->points[i].line].push_back(pl_full[i]);
-        }
-      }
-    }
-    static int count = 0;
-    static double time = 0.0;
-    count++;
-    double t0 = omp_get_wtime();
-    for (int j = 0; j < N_SCANS; j++)
-    {
-      if (pl_buff[j].size() <= 5)
-        continue;
-      pcl::PointCloud<PointType>& pl = pl_buff[j];
-      plsize = pl.size();
-      vector<orgtype>& types = typess[j];
-      types.clear();
-      types.resize(plsize);
-      plsize--;
-      for (uint i = 0; i < plsize; i++)
-      {
-        types[i].range = sqrt(pl[i].x * pl[i].x + pl[i].y * pl[i].y);
-        vx = pl[i].x - pl[i + 1].x;
-        vy = pl[i].y - pl[i + 1].y;
-        vz = pl[i].z - pl[i + 1].z;
-        types[i].dista = sqrt(vx * vx + vy * vy + vz * vz);
-      }
-      types[plsize].range = sqrt(pl[plsize].x * pl[plsize].x + pl[plsize].y * pl[plsize].y);
-      give_feature(pl, types);
-      // pl_surf += pl;
-    }
-    time += omp_get_wtime() - t0;
-    printf("Feature extraction time: %lf \n", time / count);
-  }
-  else
-  {
-    for (uint i = 1; i < plsize; i++)
-    {
-      if ((msg->points[i].line < N_SCANS) &&
-          ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
-      {
-        valid_num++;
-        if (valid_num % point_filter_num == 0)
-        {
-          pl_full[i].x = msg->points[i].x;
-          pl_full[i].y = msg->points[i].y;
-          pl_full[i].z = msg->points[i].z;
-          pl_full[i].intensity = msg->points[i].reflectivity;
-          pl_full[i].curvature = msg->points[i].offset_time /
-                                 float(1000000);  // use curvature as time of each laser points, curvature unit: ms
+//         bool is_new = false;
+//         if ((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7) || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7) ||
+//             (abs(pl_full[i].z - pl_full[i - 1].z) > 1e-7))
+//         {
+//           pl_buff[msg->points[i].line].push_back(pl_full[i]);
+//         }
+//       }
+//     }
+//     static int count = 0;
+//     static double time = 0.0;
+//     count++;
+//     double t0 = omp_get_wtime();
+//     for (int j = 0; j < N_SCANS; j++)
+//     {
+//       if (pl_buff[j].size() <= 5)
+//         continue;
+//       pcl::PointCloud<PointType>& pl = pl_buff[j];
+//       plsize = pl.size();
+//       vector<orgtype>& types = typess[j];
+//       types.clear();
+//       types.resize(plsize);
+//       plsize--;
+//       for (uint i = 0; i < plsize; i++)
+//       {
+//         types[i].range = sqrt(pl[i].x * pl[i].x + pl[i].y * pl[i].y);
+//         vx = pl[i].x - pl[i + 1].x;
+//         vy = pl[i].y - pl[i + 1].y;
+//         vz = pl[i].z - pl[i + 1].z;
+//         types[i].dista = sqrt(vx * vx + vy * vy + vz * vz);
+//       }
+//       types[plsize].range = sqrt(pl[plsize].x * pl[plsize].x + pl[plsize].y * pl[plsize].y);
+//       give_feature(pl, types);
+//       // pl_surf += pl;
+//     }
+//     time += omp_get_wtime() - t0;
+//     printf("Feature extraction time: %lf \n", time / count);
+//   }
+//   else
+//   {
+//     for (uint i = 1; i < plsize; i++)
+//     {
+//       if ((msg->points[i].line < N_SCANS) &&
+//           ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
+//       {
+//         valid_num++;
+//         if (valid_num % point_filter_num == 0)
+//         {
+//           pl_full[i].x = msg->points[i].x;
+//           pl_full[i].y = msg->points[i].y;
+//           pl_full[i].z = msg->points[i].z;
+//           pl_full[i].intensity = msg->points[i].reflectivity;
+//           pl_full[i].curvature = msg->points[i].offset_time /
+//                                  float(1000000);  // use curvature as time of each laser points, curvature unit: ms
 
-          if(((abs(pl_full[i].x - pl_full[i-1].x) > 1e-7)
-              || (abs(pl_full[i].y - pl_full[i-1].y) > 1e-7)
-              || (abs(pl_full[i].z - pl_full[i-1].z) > 1e-7))
-              && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind)))
-          {
-            pl_surf.push_back(pl_full[i]);
-          }
-        }
-      }
-    }
-  }
-}
+//           if(((abs(pl_full[i].x - pl_full[i-1].x) > 1e-7)
+//               || (abs(pl_full[i].y - pl_full[i-1].y) > 1e-7)
+//               || (abs(pl_full[i].z - pl_full[i-1].z) > 1e-7))
+//               && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind)))
+//           {
+//             pl_surf.push_back(pl_full[i]);
+//           }
+//         }
+//       }
+//     }
+//   }
+// }
 
 void Preprocess::oust64_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &msg)
 {
@@ -552,6 +556,99 @@ void Preprocess::mid360_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &
     if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind * blind))
     {
       pl_surf.push_back(std::move(added_pt));
+    }
+  }
+}
+
+void Preprocess::robosense_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &msg)
+{
+  pl_surf.clear();
+  pl_corn.clear();
+  pl_full.clear();
+
+  pcl::PointCloud<robosense_ros::Point> pl_orig;
+  pcl::fromROSMsg(*msg, pl_orig);
+  int plsize = pl_orig.points.size();
+  if (plsize == 0)
+    return;
+  pl_surf.reserve(plsize);
+
+  // rslidar_sdk's per-point "timestamp" is absolute time (seconds), same clock
+  // base as the cloud's own header.stamp. curvature must hold the per-point
+  // offset in ms relative to header.stamp (see laserMapping.cpp lidar_end_time).
+  double header_time = rclcpp::Time(msg->header.stamp).seconds();
+  given_offset_time = true;
+
+  if (feature_enabled)
+  {
+    for (int i = 0; i < N_SCANS; i++)
+    {
+      pl_buff[i].clear();
+      pl_buff[i].reserve(plsize);
+    }
+
+    for (int i = 0; i < plsize; i++)
+    {
+      int layer = pl_orig.points[i].ring;
+      if (layer >= N_SCANS)
+        continue;
+
+      PointType added_pt;
+      added_pt.normal_x = 0;
+      added_pt.normal_y = 0;
+      added_pt.normal_z = 0;
+      added_pt.x = pl_orig.points[i].x;
+      added_pt.y = pl_orig.points[i].y;
+      added_pt.z = pl_orig.points[i].z;
+      added_pt.intensity = pl_orig.points[i].intensity;
+      added_pt.curvature = (pl_orig.points[i].timestamp - header_time) * 1000.0;  // units: ms
+
+      pl_buff[layer].points.push_back(added_pt);
+    }
+
+    for (int j = 0; j < N_SCANS; j++)
+    {
+      PointCloudXYZI& pl = pl_buff[j];
+      int linesize = pl.size();
+      if (linesize < 2)
+        continue;
+      vector<orgtype>& types = typess[j];
+      types.clear();
+      types.resize(linesize);
+      linesize--;
+      for (uint i = 0; i < linesize; i++)
+      {
+        types[i].range = sqrt(pl[i].x * pl[i].x + pl[i].y * pl[i].y);
+        vx = pl[i].x - pl[i + 1].x;
+        vy = pl[i].y - pl[i + 1].y;
+        vz = pl[i].z - pl[i + 1].z;
+        types[i].dista = vx * vx + vy * vy + vz * vz;
+      }
+      types[linesize].range = sqrt(pl[linesize].x * pl[linesize].x + pl[linesize].y * pl[linesize].y);
+      give_feature(pl, types);
+    }
+  }
+  else
+  {
+    for (int i = 0; i < plsize; i++)
+    {
+      if (i % point_filter_num != 0)
+        continue;
+
+      PointType added_pt;
+      added_pt.normal_x = 0;
+      added_pt.normal_y = 0;
+      added_pt.normal_z = 0;
+      added_pt.x = pl_orig.points[i].x;
+      added_pt.y = pl_orig.points[i].y;
+      added_pt.z = pl_orig.points[i].z;
+      added_pt.intensity = pl_orig.points[i].intensity;
+      added_pt.curvature = (pl_orig.points[i].timestamp - header_time) * 1000.0;  // units: ms
+
+      if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind * blind))
+      {
+        pl_surf.points.push_back(added_pt);
+      }
     }
   }
 }
