@@ -587,17 +587,30 @@ void save_to_pcd()
     pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
 }
 
+// The ESEKF state (state_point.pos / .rot) is the pose of the IMU, not of the
+// lidar. Both callers label the result lidar_link and compose it with the URDF
+// lidar_link->body_frame mount, so the IMU->lidar extrinsic (offset_T_L_I /
+// offset_R_L_I, refined online when mapping.extrinsic_est_en is true) has to be
+// applied here. Omitting it leaves the published odometry rotated by the whole
+// IMU-to-lidar mount rotation, which on the RoboSense Airy is ~Rz(-90)Rx(180).
 template<typename T>
 void set_posestamp(T & out)
 {
-    out.pose.position.x = state_point.pos(0);
-    out.pose.position.y = state_point.pos(1);
-    out.pose.position.z = state_point.pos(2);
-    out.pose.orientation.x = geoQuat.x;
-    out.pose.orientation.y = geoQuat.y;
-    out.pose.orientation.z = geoQuat.z;
-    out.pose.orientation.w = geoQuat.w;
-    
+    const V3D p_lidar = state_point.pos + state_point.rot * state_point.offset_T_L_I;
+
+    const Eigen::Quaterniond q_imu(state_point.rot.w(), state_point.rot.x(),
+                                   state_point.rot.y(), state_point.rot.z());
+    const Eigen::Quaterniond q_ext(state_point.offset_R_L_I.w(), state_point.offset_R_L_I.x(),
+                                   state_point.offset_R_L_I.y(), state_point.offset_R_L_I.z());
+    const Eigen::Quaterniond q_lidar = (q_imu * q_ext).normalized();
+
+    out.pose.position.x = p_lidar(0);
+    out.pose.position.y = p_lidar(1);
+    out.pose.position.z = p_lidar(2);
+    out.pose.orientation.x = q_lidar.x();
+    out.pose.orientation.y = q_lidar.y();
+    out.pose.orientation.z = q_lidar.z();
+    out.pose.orientation.w = q_lidar.w();
 }
 
 bool get_lidar_link_from_body_frame_tf(
