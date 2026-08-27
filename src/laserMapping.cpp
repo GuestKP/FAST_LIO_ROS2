@@ -330,11 +330,13 @@ void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
     
 
     msg->header.stamp = get_ros_time(get_time_sec(msg_in->header.stamp) - time_diff_lidar_to_imu);
-    if (abs(timediff_lidar_wrt_imu) > 0.1 && time_sync_en)
-    {
-        msg->header.stamp = \
-        rclcpp::Time(timediff_lidar_wrt_imu + get_time_sec(msg_in->header.stamp));
-    }
+    // Upstream re-stamped here from timediff_lidar_wrt_imu, but that variable was
+    // only ever assigned in livox_pcl_cbk. This fork drops the Livox path (the
+    // callback is gone and livox_ros_driver2 is commented out in CMakeLists), so
+    // the variable was left referenced but undeclared and the file did not
+    // compile. It could never have been non-zero here anyway, so remove the dead
+    // branch rather than reintroduce a variable that is always 0. That leaves
+    // common.time_sync_en inert; it is still accepted so configs keep loading.
 
     double timestamp = get_time_sec(msg->header.stamp);
 
