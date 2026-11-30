@@ -51,6 +51,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
+#include <pcl/common/io.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -96,6 +97,7 @@ string body_frame_id = "base_link";
 double res_mean_last = 0.05, total_residual = 0.0;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
 double gyr_cov = 0.1, acc_cov = 0.1, b_gyr_cov = 0.0001, b_acc_cov = 0.0001;
+int imu_init_count = 10;
 double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min = 0, fov_deg = 0;
 double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
 int    effct_feat_num = 0, time_log_counter = 0, scan_count = 0, publish_count = 0;
@@ -132,6 +134,10 @@ V3F XAxisPoint_body(LIDAR_SP_LEN, 0.0, 0.0);
 V3F XAxisPoint_world(LIDAR_SP_LEN, 0.0, 0.0);
 V3D euler_cur;
 V3D position_last(Zero3d);
+// Most recent raw gyro sample, IMU frame. The ESEKF carries linear velocity as
+// a state but not angular rate, so body angular velocity is reconstructed at
+// publish time as (latest_gyr - bg).
+V3D latest_gyr(Zero3d);
 V3D Lidar_T_wrt_IMU(Zero3d);
 M3D Lidar_R_wrt_IMU(Eye3d);
 
@@ -349,6 +355,7 @@ void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
     }
 
     last_timestamp_imu = timestamp;
+    latest_gyr << msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z;
 
     imu_buffer.push_back(msg);
     mtx_buffer.unlock();
@@ -520,23 +527,30 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
     */
 }
 
+// Deskewed scan in the LIDAR frame, stamped at scan end (the instant every point
+// was compensated to, and the stamp of the odometry/TF just published), so a
+// consumer can place it with the normal TF tree (e.g. rtabmap scan assembly).
+//
+// Upstream ran each point through RGBpointBodyLidarToIMU but still labelled the
+// cloud with the lidar frame -- the same mismatch set_posestamp documents for
+// the pose. On the Airy that rotates the whole cloud by the ~Rz(-90)Rx(180) IMU
+// mount. feats_undistort is already in the lidar frame (see UndistortPcl), so
+// it is published as is.
+//
+// Converted to plain XYZI: PointType carries normal_x/y/z (unset) and curvature
+// (per-point time), and rtabmap takes normal fields in a scan as real normals.
 void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
 {
-    int size = feats_undistort->points.size();
-    PointCloudXYZI::Ptr laserCloudIMUBody(new PointCloudXYZI(size, 1));
+    if (feats_undistort->empty()) return;
 
-    for (int i = 0; i < size; i++)
-    {
-        RGBpointBodyLidarToIMU(&feats_undistort->points[i], \
-                            &laserCloudIMUBody->points[i]);
-    }
+    pcl::PointCloud<pcl::PointXYZI> laserCloudLidar;
+    pcl::copyPointCloud(*feats_undistort, laserCloudLidar);
 
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
-    pcl::toROSMsg(*laserCloudIMUBody, laserCloudmsg);
+    pcl::toROSMsg(laserCloudLidar, laserCloudmsg);
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
     laserCloudmsg.header.frame_id = lidar_link_frame_id;
     pubLaserCloudFull_body->publish(laserCloudmsg);
-    publish_count -= PUBFRAME_PERIOD;
 }
 
 void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect)
@@ -699,6 +713,54 @@ void publish_odometry(
         odom_local_frame_from_body_frame.pose.covariance[i*6 + 4] = P(k, 1);
         odom_local_frame_from_body_frame.pose.covariance[i*6 + 5] = P(k, 2);
     }
+
+    // Twist. Upstream never populated this, so /Odometry carried an all-zero
+    // velocity and every consumer downstream (base_footprint_detilt_publisher
+    // copies this twist onto /odom, which is what Nav2 reads) saw the robot as
+    // permanently stationary. nav_msgs/Odometry defines twist in child_frame_id,
+    // i.e. body_frame, so the ESEKF's world-frame IMU velocity has to be rotated
+    // into body_frame and lever-arm corrected out to the body origin.
+    //
+    //   T(imu<-body) = T(imu<-lidar) * T(lidar<-body)
+    // with T(imu<-lidar) the online extrinsic (offset_R_L_I / offset_T_L_I) and
+    // T(lidar<-body) the static mount looked up above.
+    const Eigen::Quaterniond q_il(state_point.offset_R_L_I.w(), state_point.offset_R_L_I.x(),
+                                  state_point.offset_R_L_I.y(), state_point.offset_R_L_I.z());
+    tf2::Quaternion q_lb_tf = tf2_lidar_link_from_body_frame.getRotation();
+    const Eigen::Quaterniond q_lb(q_lb_tf.w(), q_lb_tf.x(), q_lb_tf.y(), q_lb_tf.z());
+    const tf2::Vector3 t_lb_tf = tf2_lidar_link_from_body_frame.getOrigin();
+    const V3D t_lb(t_lb_tf.x(), t_lb_tf.y(), t_lb_tf.z());
+
+    const Eigen::Quaterniond q_ib = (q_il * q_lb).normalized();
+    const V3D t_ib = q_il * t_lb + state_point.offset_T_L_I;
+
+    // Angular rate of the body, IMU frame -> body frame (rigid body: same vector).
+    const V3D omega_imu  = latest_gyr - state_point.bg;
+    const V3D omega_body = q_ib.conjugate() * omega_imu;
+
+    // Velocity of the IMU origin in the IMU frame, then transported to the body
+    // origin (v_p = v_o + omega x r) and expressed in body_frame.
+    const V3D v_imu_in_imu  = state_point.rot.conjugate() * state_point.vel;
+    const V3D v_body_in_imu = v_imu_in_imu + omega_imu.cross(t_ib);
+    const V3D v_body        = q_ib.conjugate() * v_body_in_imu;
+
+    odom_local_frame_from_body_frame.twist.twist.linear.x  = v_body(0);
+    odom_local_frame_from_body_frame.twist.twist.linear.y  = v_body(1);
+    odom_local_frame_from_body_frame.twist.twist.linear.z  = v_body(2);
+    odom_local_frame_from_body_frame.twist.twist.angular.x = omega_body(0);
+    odom_local_frame_from_body_frame.twist.twist.angular.y = omega_body(1);
+    odom_local_frame_from_body_frame.twist.twist.angular.z = omega_body(2);
+
+    // Linear-velocity covariance is state block 12..14 (pos 0-2, rot 3-5,
+    // offset_R 6-8, offset_T 9-11, vel 12-14), rotated into body_frame.
+    // Angular rate is not a filter state; its covariance is left at 0.
+    const M3D R_ib = q_ib.conjugate().toRotationMatrix();
+    Eigen::Matrix3d P_vel = P.block<3, 3>(12, 12);
+    P_vel = R_ib * P_vel * R_ib.transpose();
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            odom_local_frame_from_body_frame.twist.covariance[i*6 + j] = P_vel(i, j);
+
     pubOdomAftMapped->publish(odom_local_frame_from_body_frame);
 }
 
@@ -894,6 +956,7 @@ public:
         this->declare_parameter<double>("mapping.acc_cov", 0.1);
         this->declare_parameter<double>("mapping.b_gyr_cov", 0.0001);
         this->declare_parameter<double>("mapping.b_acc_cov", 0.0001);
+        this->declare_parameter<int>("mapping.imu_init_count", 10);
         this->declare_parameter<double>("preprocess.blind", 0.01);
         this->declare_parameter<int>("preprocess.lidar_type", AVIA);
         this->declare_parameter<int>("preprocess.scan_line", 16);
@@ -932,6 +995,7 @@ public:
         this->get_parameter_or<double>("mapping.acc_cov",acc_cov,0.1);
         this->get_parameter_or<double>("mapping.b_gyr_cov",b_gyr_cov,0.0001);
         this->get_parameter_or<double>("mapping.b_acc_cov",b_acc_cov,0.0001);
+        this->get_parameter_or<int>("mapping.imu_init_count",imu_init_count,10);
         this->get_parameter_or<double>("preprocess.blind", p_pre->blind, 0.01);
         this->get_parameter_or<int>("preprocess.lidar_type", p_pre->lidar_type, ROBOSENSE);
         this->get_parameter_or<int>("preprocess.scan_line", p_pre->N_SCANS, 16);
@@ -977,6 +1041,7 @@ public:
         p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
         p_imu->set_gyr_bias_cov(V3D(b_gyr_cov, b_gyr_cov, b_gyr_cov));
         p_imu->set_acc_bias_cov(V3D(b_acc_cov, b_acc_cov, b_acc_cov));
+        p_imu->set_init_count(imu_init_count);
 
         fill(epsi, epsi+23, 0.001);
         kf.init_dyn_share(get_f, df_dx, df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);
@@ -1100,9 +1165,16 @@ private:
             normvec->resize(feats_down_size);
             feats_down_world->resize(feats_down_size);
 
-            V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
-            fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
-            <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
+            // Debug trace for Log/plot.py, gated like its mat_out.txt partner.
+            // Ungated, this endl-flushed every scan to the SD card from the only
+            // processing thread, so a system-wide write stall froze LIO for 3-10 s
+            // and it diverged (2026-09-22).
+            if (runtime_pos_log)
+            {
+                V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
+                fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
+                <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
+            }
 
             if(0) // If you need to see map point, change to "if(1)"
             {
@@ -1144,7 +1216,9 @@ private:
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
             if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
-            if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
+            // Independent of scan_publish_en, so the body cloud can be enabled
+            // without also serializing the world-frame cloud nobody reads.
+            if (scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
             // if (map_pub_en) publish_map(pubLaserCloudMap_);
 
@@ -1172,7 +1246,7 @@ private:
                 s_plot10[time_log_counter] = add_point_size;
                 time_log_counter ++;
                 printf("[ mapping ]: time: IMU + Map + Input Downsample: %0.6f ave match: %0.6f ave solve: %0.6f  ave ICP: %0.6f  map incre: %0.6f ave total: %0.6f icp: %0.6f construct H: %0.6f \n",t1-t0,aver_time_match,aver_time_solve,t3-t1,t5-t3,aver_time_consu,aver_time_icp, aver_time_const_H_time);
-                ext_euler = SO3ToEuler(state_point.offset_R_L_I);
+                V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
                 fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " " << euler_cur.transpose() << " " << state_point.pos.transpose()<< " " << ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<<" "<< state_point.vel.transpose() \
                 <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<<" "<<feats_undistort->points.size()<<endl;
                 dump_lio_state_to_log(fp);

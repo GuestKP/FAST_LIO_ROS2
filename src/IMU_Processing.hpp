@@ -23,6 +23,17 @@
 
 /// *************Preconfiguration
 
+// Number of IMU samples averaged to seed gravity direction and gyro bias.
+// Upstream hard-codes 10. At this lidar's real 50 Hz IMU (the RoboSense Airy
+// firmware ODR -- the "200 Hz" figure repeated elsewhere in this tree was never
+// measured and is wrong) that is a 0.2 s window. The averaged gravity/bias
+// error is set by the sample COUNT, not the rate (mean of a stationary signal:
+// error ~ sigma/sqrt(N)): 10 samples leaves up to ~0.34 deg of gravity-direction
+// error and ~0.14 deg/s of gyro-bias error, which the filter then carries as z
+// drift because init_P locks gravity in at 1e-5. Settable via the
+// mapping.imu_init_count parameter (see set_init_count), but it is deliberately
+// left UNSET on this robot: the default 10 performs better here, and larger
+// values overrun the bringup schedule (400 -> ~8 s of init at 50 Hz).
 #define MAX_INI_COUNT (10)
 
 const bool time_list(PointType &x, PointType &y) {return (x.curvature < y.curvature);};
@@ -57,6 +68,8 @@ class ImuProcess
   V3D cov_bias_gyr;
   V3D cov_bias_acc;
   double first_lidar_time;
+  int max_ini_count = MAX_INI_COUNT;
+  void set_init_count(int n) { max_ini_count = n; }
 
  private:
   void IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, int &N);
@@ -191,7 +204,7 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
   }
   state_ikfom init_state = kf_state.get_x();
   init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);
-  
+
   //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
   init_state.bg  = mean_gyr;
   init_state.offset_T_L_I = Lidar_T_wrt_IMU;
@@ -354,7 +367,7 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
     last_imu_   = meas.imu.back();
 
     state_ikfom imu_state = kf_state.get_x();
-    if (init_iter_num > MAX_INI_COUNT)
+    if (init_iter_num > max_ini_count)
     {
       cov_acc *= pow(G_m_s2 / mean_acc.norm(), 2);
       imu_need_init_ = false;
